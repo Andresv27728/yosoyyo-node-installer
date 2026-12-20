@@ -9,6 +9,7 @@ const PANEL_URL = (process.env.PANEL_URL || 'https://host-yosoyyo.onrender.com')
 const DATA_DIR = path.resolve(process.env.AGENT_DATA_DIR || './agent-data');
 const CONFIG_FILE = path.join(DATA_DIR, 'node.json');
 const NODE_NAME = process.env.NODE_NAME || `Nodo-${os.hostname()}`;
+const REQUEST_TIMEOUT_MS = 15000;
 const apps = new Map();
 
 fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
@@ -27,8 +28,16 @@ function loadConfig() {
   return null;
 }
 
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+async function request(url, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try { return await fetch(url, { ...options, signal: controller.signal }); }
+  finally { clearTimeout(timer); }
+}
+
 async function enroll() {
-  const response = await fetch(`${PANEL_URL}/api/nodes/auto-enroll`, {
+  const response = await request(`${PANEL_URL}/api/nodes/auto-enroll`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: NODE_NAME, platform: process.platform, hostname: os.hostname(), cpus: os.cpus().length, memory: os.totalmem() })
@@ -41,10 +50,21 @@ async function enroll() {
   console.log(`[Node] Nodo enrolado: ${data.id}`);
   return config;
 }
+async function enrollWithRetry() {
+  let delay = 5000;
+  while (true) {
+    try { return await enroll(); }
+    catch (error) {
+      console.error(`[Node] Render no disponible al iniciar: ${error.name === 'AbortError' ? 'tiempo de espera agotado' : error.message}. Reintentando en ${Math.ceil(delay / 1000)}s`);
+      await sleep(delay);
+      delay = Math.min(delay * 2, 60000);
+    }
+  }
+}
 
 function state(id) { if (!apps.has(id)) apps.set(id, { status: 'offline', logs: [] }); return apps.get(id); }
 async function panel(config, method, route, body) {
-  const response = await fetch(`${config.panelUrl}${route}`, { method, headers: { 'content-type': 'application/json', 'x-node-id': config.nodeId, 'x-node-token': config.nodeToken }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  const response = await request(`${config.panelUrl}${route}`, { method, headers: { 'content-type': 'application/json', 'x-node-id': config.nodeId, 'x-node-token': config.nodeToken }, ...(body ? { body: JSON.stringify(body) } : {}) });
   if (!response.ok) throw new Error(`panel ${response.status}`);
   return response.json();
 }
@@ -59,6 +79,7 @@ async function writeFile(config, c) { fs.writeFileSync(safePath(c.appId, c.path)
 async function start(config, c) { const s = state(c.appId); s.path = s.path || dir(c.appId); if (!fs.existsSync(s.path)) throw new Error('Repositorio no instalado'); log(config, c.appId, 'Ejecutando npm install...'); await execFileAsync('npm', ['install', '--no-audit', '--no-fund'], { cwd: s.path, timeout: 300000 }); let cmd = 'node'; let args = [s.mainFile || 'index.js']; try { const pkg = JSON.parse(fs.readFileSync(path.join(s.path, 'package.json'))); if (pkg.scripts?.start) { cmd = 'npm'; args = ['start']; } } catch {} const child = spawn(cmd, args, { cwd: s.path, env: { ...process.env, FORCE_COLOR: '1' }, stdio: ['pipe', 'pipe', 'pipe'] }); s.process = child; s.status = 'running'; child.stdout.on('data', data => log(config, c.appId, data, 'stdout')); child.stderr.on('data', data => log(config, c.appId, data, 'stderr')); child.on('close', code => { s.status = 'offline'; s.process = null; log(config, c.appId, `Proceso detenido (${code})`); event(config, c.appId, 'offline', { pid: null }); }); await event(config, c.appId, 'running', { pid: child.pid, uptime: 0 }); }
 async function stop(config, c) { const s = state(c.appId); if (s.process) s.process.kill('SIGTERM'); s.process = null; s.status = 'offline'; log(config, c.appId, 'Proceso detenido'); await event(config, c.appId, 'offline', { pid: null }); }
 async function handle(config, c) { if (c.type === 'deploy') return deploy(config, c); if (c.type === 'files') return files(config, c); if (c.type === 'readFile') return readFile(config, c); if (c.type === 'writeFile') return writeFile(config, c); if (c.type === 'start') return start(config, c); if (c.type === 'stop') return stop(config, c); if (c.type === 'restart') { await stop(config, c); return start(config, c); } if (c.type === 'status') return event(config, c.appId, state(c.appId).status, { pid: state(c.appId).process?.pid || null }); if (c.type === 'logs') return event(config, c.appId, state(c.appId).status, { logs: state(c.appId).logs }); }
-async function loop(config) { try { await panel(config, 'POST', '/api/nodes/register', { platform: process.platform, hostname: os.hostname(), cpus: os.cpus().length, memory: os.totalmem(), enrollment: true }); const { commands = [] } = await panel(config, 'GET', '/api/nodes/poll'); for (const command of commands) { try { await handle(config, command); } catch (error) { log(config, command.appId || 'node', error.message, 'error'); await event(config, command.appId, 'error', { requestId: command.requestId, error: error.message }); } } } catch (error) { console.error('[Node] sin conexion:', error.message); } setTimeout(() => loop(config), 5000); }
+let reconnectDelay = 5000;
+async function loop(config) { try { await panel(config, 'POST', '/api/nodes/register', { platform: process.platform, hostname: os.hostname(), cpus: os.cpus().length, memory: os.totalmem(), enrollment: true }); const { commands = [] } = await panel(config, 'GET', '/api/nodes/poll'); reconnectDelay = 5000; for (const command of commands) { try { await handle(config, command); } catch (error) { log(config, command.appId || 'node', error.message, 'error'); await event(config, command.appId, 'error', { requestId: command.requestId, error: error.message }); } } } catch (error) { console.error(`[Node] sin conexión: ${error.name === 'AbortError' ? 'tiempo de espera agotado' : error.message}. Reintentando en ${Math.ceil(reconnectDelay / 1000)}s`); reconnectDelay = Math.min(reconnectDelay * 2, 60000); } setTimeout(() => loop(config), reconnectDelay); }
 
-(async () => { try { const config = loadConfig() || await enroll(); console.log(`[Node] Conectando a ${config.panelUrl}`); await loop(config); } catch (error) { console.error('[Node] ERROR:', error.message); process.exitCode = 1; } })();
+(async () => { try { const config = loadConfig() || await enrollWithRetry(); console.log(`[Node] Conectando a ${config.panelUrl}`); await loop(config); } catch (error) { console.error('[Node] ERROR:', error.message); process.exitCode = 1; } })();

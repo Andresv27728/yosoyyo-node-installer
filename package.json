@@ -1,0 +1,9 @@
+{
+  "name": "yosoyyo-node-agent",
+  "version": "2.0.0",
+  "private": false,
+  "description": "Agente outbound de YoSoyYO Host con enrolamiento de un solo uso",
+  "main": "agent.js",
+  "scripts": { "start": "node agent.js" },
+  "engines": { "node": ">=18" }
+}

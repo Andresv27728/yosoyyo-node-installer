@@ -19,6 +19,9 @@ function saveConfig(config) {
   fs.writeFileSync(temp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(temp, CONFIG_FILE);
 }
+function removeConfig() {
+  try { fs.rmSync(CONFIG_FILE, { force: true }); } catch {}
+}
 
 function loadConfig() {
   try { return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch {}
@@ -65,7 +68,7 @@ async function enrollWithRetry() {
 function state(id) { if (!apps.has(id)) apps.set(id, { status: 'offline', logs: [] }); return apps.get(id); }
 async function panel(config, method, route, body) {
   const response = await request(`${config.panelUrl}${route}`, { method, headers: { 'content-type': 'application/json', 'x-node-id': config.nodeId, 'x-node-token': config.nodeToken }, ...(body ? { body: JSON.stringify(body) } : {}) });
-  if (!response.ok) throw new Error(`panel ${response.status}`);
+  if (!response.ok) { const error = new Error(`panel ${response.status}`); error.status = response.status; throw error; }
   return response.json();
 }
 async function event(config, appId, status, data = {}) { try { await panel(config, 'POST', '/api/nodes/events', { appId, status, data }); } catch (error) { console.error('[Node] evento:', error.message); } }
@@ -80,6 +83,6 @@ async function start(config, c) { const s = state(c.appId); s.path = s.path || d
 async function stop(config, c) { const s = state(c.appId); if (s.process) s.process.kill('SIGTERM'); s.process = null; s.status = 'offline'; log(config, c.appId, 'Proceso detenido'); await event(config, c.appId, 'offline', { pid: null }); }
 async function handle(config, c) { if (c.type === 'deploy') return deploy(config, c); if (c.type === 'files') return files(config, c); if (c.type === 'readFile') return readFile(config, c); if (c.type === 'writeFile') return writeFile(config, c); if (c.type === 'start') return start(config, c); if (c.type === 'stop') return stop(config, c); if (c.type === 'restart') { await stop(config, c); return start(config, c); } if (c.type === 'status') return event(config, c.appId, state(c.appId).status, { pid: state(c.appId).process?.pid || null }); if (c.type === 'logs') return event(config, c.appId, state(c.appId).status, { logs: state(c.appId).logs }); }
 let reconnectDelay = 5000;
-async function loop(config) { try { await panel(config, 'POST', '/api/nodes/register', { platform: process.platform, hostname: os.hostname(), cpus: os.cpus().length, memory: os.totalmem(), enrollment: true }); const { commands = [] } = await panel(config, 'GET', '/api/nodes/poll'); reconnectDelay = 5000; for (const command of commands) { try { await handle(config, command); } catch (error) { log(config, command.appId || 'node', error.message, 'error'); await event(config, command.appId, 'error', { requestId: command.requestId, error: error.message }); } } } catch (error) { console.error(`[Node] sin conexión: ${error.name === 'AbortError' ? 'tiempo de espera agotado' : error.message}. Reintentando en ${Math.ceil(reconnectDelay / 1000)}s`); reconnectDelay = Math.min(reconnectDelay * 2, 60000); } setTimeout(() => loop(config), reconnectDelay); }
+async function loop(config) { try { await panel(config, 'POST', '/api/nodes/register', { platform: process.platform, hostname: os.hostname(), cpus: os.cpus().length, memory: os.totalmem(), enrollment: true }); const { commands = [] } = await panel(config, 'GET', '/api/nodes/poll'); reconnectDelay = 5000; for (const command of commands) { try { await handle(config, command); } catch (error) { log(config, command.appId || 'node', error.message, 'error'); await event(config, command.appId, 'error', { requestId: command.requestId, error: error.message }); } } } catch (error) { if (error.status === 401 || error.status === 403) { console.error('[Node] Token rechazado por Render. Borrando credenciales locales y solicitando un token nuevo.'); removeConfig(); const freshConfig = await enrollWithRetry(); console.log(`[Node] Token renovado. Nuevo nodo: ${freshConfig.nodeId}`); return loop(freshConfig); } console.error(`[Node] sin conexión: ${error.name === 'AbortError' ? 'tiempo de espera agotado' : error.message}. Reintentando en ${Math.ceil(reconnectDelay / 1000)}s`); reconnectDelay = Math.min(reconnectDelay * 2, 60000); } setTimeout(() => loop(config), reconnectDelay); }
 
 (async () => { try { const config = loadConfig() || await enrollWithRetry(); console.log(`[Node] Conectando a ${config.panelUrl}`); await loop(config); } catch (error) { console.error('[Node] ERROR:', error.message); process.exitCode = 1; } })();

@@ -8,8 +8,7 @@ const execFileAsync = promisify(execFile);
 const PANEL_URL = (process.env.PANEL_URL || 'https://host-yosoyyo.onrender.com').replace(/\/$/, '');
 const DATA_DIR = path.resolve(process.env.AGENT_DATA_DIR || './agent-data');
 const CONFIG_FILE = path.join(DATA_DIR, 'node.json');
-const ENROLLMENT_CODE = process.env.ENROLLMENT_CODE || '';
-const NODE_NAME = process.env.NODE_NAME || os.hostname();
+const NODE_NAME = process.env.NODE_NAME || `Nodo-${os.hostname()}`;
 const apps = new Map();
 
 fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
@@ -29,13 +28,10 @@ function loadConfig() {
 }
 
 async function enroll() {
-  if (!ENROLLMENT_CODE) {
-    throw new Error(`Falta ENROLLMENT_CODE. Genera un codigo en ${PANEL_URL} y vuelve a iniciar el agente.`);
-  }
-  const response = await fetch(`${PANEL_URL}/api/nodes/enroll`, {
+  const response = await fetch(`${PANEL_URL}/api/nodes/auto-enroll`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ code: ENROLLMENT_CODE, name: NODE_NAME, platform: process.platform, hostname: os.hostname(), cpus: os.cpus().length, memory: os.totalmem() })
+    body: JSON.stringify({ name: NODE_NAME, platform: process.platform, hostname: os.hostname(), cpus: os.cpus().length, memory: os.totalmem() })
   });
   if (!response.ok) throw new Error(`Enrolamiento rechazado por el panel (${response.status})`);
   const data = await response.json();
